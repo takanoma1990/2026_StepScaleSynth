@@ -1,0 +1,430 @@
+// 加速度から一歩を検出 → 一歩ごとに音を鳴らす（リバーブ付き）
+// 音色は3種類：単音（サイン波） / 粒（ペンタトニックの短い音をいくつか） / ホワイトノイズ＋フィルタの上下
+// p5.js v2 ＋ p5.sound（v0.4系） / スマホのブラウザで実行（HTTPS必須）
+
+let started = false;
+let starting = false;
+
+// ---- 歩行検出 ----
+const THRESH = 1.2;        // ピーク閾値 [m/s^2]（端末・持ち方で要調整）
+const STRONG = 6;          // これ以上を「一番強い一歩」とみなす [m/s^2]
+const MIN_INTERVAL = 280;  // 一歩の最短間隔 [ms]（二重検出防止）
+let gravity = 9.8;         // 重力成分の推定（ゆっくり追従）
+let smoothAcc = 0;         // 平滑化した動的加速度
+let prev = 0, prev2 = 0;
+let lastStep = 0;
+let steps = 0;
+let history = [];
+let motionOK = false;      // モーションセンサーが使えるか
+
+// ---- 音階 ----
+const BASE_MIDI = 50;            // 一番低い音（60 = ド / C4）
+const PENTA = [0, 2, 4, 7, 9];   // メジャーペンタトニック（ド レ ミ ソ ラ）
+const OCTAVES = 3;               // 何オクターブの範囲から選ぶか
+const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+let lastNote = -1;
+let noteLabel = '';
+
+// ---- 音色の切り替え ----
+let timbre = 'grain';      // 'mono' | 'grain' | 'noise'
+let soundOn = true;
+
+// ---- 単音（サイン波） ----
+const MONO_GLIDE = 0.02;   // 音程が移るときのすべり [s]
+// エンベロープ：立ち上がり, 減衰, 保持, 余韻 [s]
+// （p5.sound v0.4 の play() は3番目の値を「保持の秒数」と「保持の音量」の両方に使う）
+const MONO_ENV = [0.01, 0.12, 0.03, 0.25];
+let mono;
+
+// ---- 粒（ぽこぽこ） ----
+const VOICES = 16;         // 同時に鳴らせる粒の数（発音器を使い回す）
+const MIN_GRAINS = 2;      // 一歩で鳴る粒の数（一番弱い一歩）
+const MAX_GRAINS = 7;      // 一歩で鳴る粒の数（一番強い一歩）
+const SPREAD = 0.25;       // 粒がばらける時間幅 [s]
+let voices = [];
+let voiceIndex = 0;
+
+// ---- ノイズ ----
+const NOISE_VOICES = 2;    // 前の一歩の音と重なってもいいように2つを交互に使う
+const NOISE_SWEEP = 0.15;  // フィルタが動く時間 [s]
+const NOISE_LOW = 300;     // フィルタの一番低い周波数 [Hz]
+const NOISE_HIGH = 1500;   // フィルタの一番高い周波数（強く踏んだとき＋1500Hz）[Hz]
+const NOISE_Q = 1;         // フィルタの鋭さ（大きいほど「ヒュー」と鋭くなる）
+const NOISE_ENV = [0.01, 0.08, 0.03, 0.15]; // 立ち上がり, 減衰, 保持, 余韻 [s]
+let noises = [];
+let noiseIndex = 0;
+let noiseUp = false;       // 一歩ごとに上がる／下がるを交互にする
+
+// ---- リバーブ・全体 ----
+const REVERB_SEC = 5.5;    // 残響の長さ [s]（初期値）
+const REVERB_WET = 0.6;    // 原音と残響の比率（0 = 原音だけ, 1 = 残響だけ）（初期値）
+const MASTER_VOL = 0.8;    // 全体の音量（初期値）
+let reverb;
+let reverbOn = true;
+let reverbWet = REVERB_WET;
+let masterGain;
+let masterVol = MASTER_VOL;
+
+function setup() {
+  // キャンバスは画面上側（#stage）の大きさに合わせる
+  const stage = document.getElementById('stage');
+  const cnv = createCanvas(stage.clientWidth, stage.clientHeight);
+  cnv.parent(stage);
+  // パネルが出たときや画面の向きが変わったときに大きさを合わせ直す
+  new ResizeObserver(fitCanvas).observe(stage);
+  textAlign(CENTER, CENTER);
+  setupSound();
+  setupUI();
+}
+
+// ================= 開始 =================
+
+async function start() {
+  if (started || starting) return;
+  starting = true;
+  // iPhoneのマナーモード中でも鳴らす（Safari 16.4以降）
+  if (navigator.audioSession) navigator.audioSession.type = 'playback';
+  // 音の再生を有効にする（awaitより前、ユーザー操作の直後に呼ぶ）
+  userStartAudio();
+
+  motionOK = true;
+  if (typeof DeviceMotionEvent !== 'undefined' &&
+      typeof DeviceMotionEvent.requestPermission === 'function') {
+    try {
+      const res = await DeviceMotionEvent.requestPermission(); // iOS
+      if (res !== 'granted') motionOK = false;
+    } catch (e) {
+      motionOK = false;
+    }
+  }
+  if (motionOK) window.addEventListener('devicemotion', onMotion);
+
+  started = true;
+  document.getElementById('startOverlay').hidden = true;
+  document.getElementById('panel').hidden = false;
+}
+
+// アプリを切り替えて戻ってきたときなどに音が止まっていたら再開する
+function ensureAudio() {
+  userStartAudio();
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && started) ensureAudio();
+});
+
+// ================= 歩行検出 =================
+
+function onMotion(e) {
+  const a = e.accelerationIncludingGravity;
+  if (!a || a.x === null) return;
+
+  const accMag = Math.hypot(a.x, a.y, a.z);   // 向きに依存しないよう大きさを使う
+  gravity += (accMag - gravity) * 0.02;       // ローパスで重力成分を推定
+  const dyn = accMag - gravity;            // 動的成分（体の上下動）
+  smoothAcc += (dyn - smoothAcc) * 0.3;       // 細かいノイズを軽く除去
+
+  // 極大点かつ閾値超え かつ 前の一歩から十分経過 → 一歩
+  const now = performance.now();
+  if (prev > THRESH && prev > prev2 && prev >= smoothAcc &&
+      now - lastStep > MIN_INTERVAL) {
+    lastStep = now;
+    steps++;
+    playStep(prev);
+  }
+  prev2 = prev;
+  prev = smoothAcc;
+
+  history.push(smoothAcc);
+  if (history.length > 200) history.shift();
+}
+
+// ================= 音 =================
+
+// p5.soundの部品は作った時点でスピーカーにつながっているので、
+// いったん外してから順番につなぎ直す
+function chain(...nodes) {
+  for (let i = 0; i < nodes.length - 1; i++) {
+    nodes[i].disconnect();
+    nodes[i].connect(nodes[i + 1]);
+  }
+}
+
+function setupSound() {
+  // 全体の音量（ミュートにも使う）：リバーブ → masterGain → スピーカー
+  const ctx = getAudioContext();
+  masterGain = ctx.createGain();
+  masterGain.gain.value = masterVol;
+  masterGain.connect(ctx.destination);
+
+  reverb = new p5.Reverb(REVERB_SEC);
+  reverb.wet(REVERB_WET);
+  reverb.disconnect();
+  reverb.output.connect(masterGain);
+  // p5.sound（内部はTone.js）は標準で0.1秒先に音を予約するので、
+  // 着地と音がずれないように0にする
+  reverb.node.context.lookAhead = 0;
+
+  // --- 単音：サイン波 → エンベロープ → リバーブ ---
+  {
+    const osc = new p5.SinOsc();
+    const env = new p5.Envelope(...MONO_ENV);
+    chain(osc, env, reverb);
+    osc.start();
+    mono = { osc, env };
+  }
+
+  // --- 粒：三角波 → エンベロープ → ローパス → パン → リバーブ（VOICES個を使い回す） ---
+  for (let i = 0; i < VOICES; i++) {
+    const osc = new p5.TriOsc();
+    const env = new p5.Envelope(0.005, 0.1, 0.15, 0.1);
+    const lp = new p5.LowPass(3000);
+    const pan = new p5.Panner();
+    chain(osc, env, lp, pan, reverb);
+    osc.start(); // 鳴らしっぱなしにして、エンベロープで音を出す
+    voices.push({ osc, env, lp, pan });
+  }
+
+  // --- ノイズ：ホワイトノイズ → エンベロープ → バンドパス → パン → リバーブ ---
+  for (let i = 0; i < NOISE_VOICES; i++) {
+    const noiseSrc = new p5.Noise('white');
+    const env = new p5.Envelope(...NOISE_ENV);
+    const bp = new p5.BandPass(1000);
+    bp.res(NOISE_Q);
+    const pan = new p5.Panner();
+    chain(noiseSrc, env, bp, pan, reverb);
+    noiseSrc.start();
+    noises.push({ noiseSrc, env, bp, pan });
+  }
+}
+
+// フィルタの周波数を from → to へ sec 秒かけて動かす
+function sweep(filter, from, to, sec) {
+  const f = filter.node.frequency;
+  const t = getAudioContext().currentTime;
+  f.cancelScheduledValues(t);
+  f.setValueAtTime(from, t);
+  f.exponentialRampToValueAtTime(to, t + sec);
+}
+
+function midiToFreq(m) {
+  return 440 * Math.pow(2, (m - 69) / 12);
+}
+
+function noteName(m) {
+  return NOTE_NAMES[m % 12] + (Math.floor(m / 12) - 1);
+}
+
+// 音階からランダムに1音選ぶ（直前と同じ音は避ける）
+function randomNote() {
+  let n;
+  do {
+    const oct = Math.floor(Math.random() * OCTAVES);
+    const deg = PENTA[Math.floor(Math.random() * PENTA.length)];
+    n = BASE_MIDI + oct * 12 + deg;
+  } while (n === lastNote);
+  lastNote = n;
+  return n;
+}
+
+// 一歩ぶんの音を、選んでいる音色で鳴らす
+function playStep(strength) {
+  if (!soundOn) return;
+  // 踏み込みの強さを 0〜1 にする
+  const k = constrain(map(strength, THRESH, STRONG, 0, 1), 0, 1);
+  if (timbre === 'mono') playMono(k);
+  else if (timbre === 'grain') playBurst(k);
+  else playNoise(k);
+}
+
+// --- 単音：一歩でサイン波を1音。強く踏むほど大きく ---
+function playMono(k) {
+  const midi = randomNote();
+  mono.osc.freq(midiToFreq(midi), MONO_GLIDE);
+  mono.osc.amp(0.25 + 0.35 * k, 0);
+  mono.env.play();
+  noteLabel = noteName(midi);
+}
+
+// --- 粒：一歩で短い音の粒をいくつか。強く踏むほど粒が多く、大きく、明るい ---
+function playBurst(k) {
+  const n = Math.round(MIN_GRAINS + (MAX_GRAINS - MIN_GRAINS) * k);
+  const names = [];
+  for (let i = 0; i < n; i++) {
+    // 1粒目はすぐ鳴らし、残りは少しずつばらけて鳴らす
+    const delay = i === 0 ? 0 : random(SPREAD);
+    const midi = randomNote();
+    setTimeout(() => playGrain(midi, k), delay * 1000);
+    names.push(noteName(midi));
+  }
+  noteLabel = names.join(' ');
+}
+
+function playGrain(midi, k) {
+  const v = voices[voiceIndex];
+  voiceIndex = (voiceIndex + 1) % VOICES;
+
+  v.osc.freq(midiToFreq(midi));
+  v.osc.amp(0.15 + 0.25 * k, 0);         // 強く踏むほど大きく
+  v.lp.freq(1500 + 5000 * k);            // 強く踏むほど明るく
+  v.pan.pan(random(-0.8, 0.8));          // 左右にランダムに散らす
+  v.env.releaseTime(random(0.05, 0.15)); // 余韻の長さを少しばらつかせる
+  v.env.play();
+}
+
+// --- ノイズ：一歩ごとにフィルタが上がる／下がるを交互に。強く踏むほど大きく、高くまで動く ---
+function playNoise(k) {
+  const v = noises[noiseIndex];
+  noiseIndex = (noiseIndex + 1) % NOISE_VOICES;
+
+  noiseUp = !noiseUp;
+  const high = NOISE_HIGH + 1500 * k;
+  if (noiseUp) sweep(v.bp, NOISE_LOW, high, NOISE_SWEEP);
+  else sweep(v.bp, high, NOISE_LOW, NOISE_SWEEP);
+
+  v.noiseSrc.amp(0.2 + 0.3 * k, 0);
+  v.pan.pan(noiseUp ? 0.4 : -0.4);       // 上がるときは右、下がるときは左
+  v.env.play();
+  noteLabel = noiseUp ? '↑ noise' : '↓ noise';
+}
+
+// ---- 全体の音量・リバーブ ----
+function applyMaster() {
+  const t = getAudioContext().currentTime;
+  masterGain.gain.setTargetAtTime(soundOn ? masterVol : 0, t, 0.02);
+}
+
+function applyReverbMix() {
+  reverb.wet(reverbOn ? reverbWet : 0);  // OFFのときは原音だけ
+}
+
+// ================= 操作パネル =================
+
+function setupUI() {
+  const $ = (id) => document.getElementById(id);
+
+  $('startBtn').addEventListener('click', start);
+
+  // 音 ON / OFF
+  $('soundBtn').addEventListener('click', (e) => {
+    ensureAudio();
+    soundOn = !soundOn;
+    e.currentTarget.classList.toggle('on', soundOn);
+    e.currentTarget.textContent = soundOn ? '音 ON' : '音 OFF';
+    applyMaster();
+  });
+
+  // テスト：歩かなくても一歩ぶん鳴らす
+  $('testBtn').addEventListener('click', () => {
+    ensureAudio();
+    playStep(THRESH + (STRONG - THRESH) * random(0.3, 0.9));
+  });
+
+  // 音色の切り替え
+  const segButtons = document.querySelectorAll('#timbreSeg button');
+  segButtons.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      ensureAudio();
+      timbre = btn.dataset.timbre;
+      segButtons.forEach((b) => b.classList.toggle('on', b === btn));
+      noteLabel = '';
+    });
+  });
+
+  // 音量
+  const vol = $('volSlider');
+  vol.value = MASTER_VOL;
+  const showVol = () => ($('volVal').textContent = Math.round(vol.value * 100) + '%');
+  vol.addEventListener('input', () => {
+    masterVol = parseFloat(vol.value);
+    showVol();
+    applyMaster();
+  });
+  showVol();
+
+  // リバーブ ON / OFF
+  const revLen = $('revLenSlider');
+  const revMix = $('revMixSlider');
+  $('revBtn').addEventListener('click', (e) => {
+    ensureAudio();
+    reverbOn = !reverbOn;
+    e.currentTarget.classList.toggle('on', reverbOn);
+    e.currentTarget.textContent = reverbOn ? 'ON' : 'OFF';
+    revLen.disabled = revMix.disabled = !reverbOn;
+    applyReverbMix();
+  });
+
+  // 残響の長さ：残響を作り直す処理が重いので、指を離したとき（change）に反映する
+  revLen.value = REVERB_SEC;
+  const showLen = () => ($('revLenVal').textContent = parseFloat(revLen.value).toFixed(1) + ' 秒');
+  revLen.addEventListener('input', showLen);
+  revLen.addEventListener('change', () => reverb.set(parseFloat(revLen.value)));
+  showLen();
+
+  // 原音と残響の比率
+  revMix.value = REVERB_WET;
+  const showMix = () => {
+    const w = Math.round(revMix.value * 100);
+    $('revMixVal').textContent = (100 - w) + ' : ' + w;
+  };
+  revMix.addEventListener('input', () => {
+    reverbWet = parseFloat(revMix.value);
+    showMix();
+    applyReverbMix();
+  });
+  showMix();
+}
+
+// ================= 表示 =================
+
+function draw() {
+  background(20);
+  if (!started) return;
+
+  const h = height;
+
+  // 上から：歩数 → 音名 → 波形（文字は固定の位置、波形は残りの高さに合わせる）
+  fill(255);
+  noStroke();
+  textSize(48);
+  text(steps, width / 2, 44);
+  textSize(13);
+  text('steps', width / 2, 78);
+  textSize(20);
+  text(noteLabel, width / 2, 110);
+
+  const top = 135;                    // 波形を描く範囲の上端
+  const area = max(h - top - 8, 40);  // 波形を描く範囲の高さ
+
+  if (!motionOK) {
+    textSize(14);
+    fill(255, 160, 160);
+    text('モーションセンサーが使えません\n（テストボタンで音を確認できます）', width / 2, top + area * 0.4);
+    return;
+  }
+
+  // 動的加速度の波形と閾値ライン
+  const cy = top + area * 0.7;
+  const sc = constrain(area * 0.09, 4, 20); // 1 m/s^2 あたりのピクセル（範囲の高さに合わせる）
+  stroke(255, 80, 80);
+  line(0, cy - THRESH * sc, width, cy - THRESH * sc);
+  stroke(255, 120);
+  line(0, cy, width, cy);
+  noFill();
+  stroke(120, 200, 255);
+  beginShape();
+  for (let i = 0; i < history.length; i++) {
+    // 画面からはみ出さないように上下を制限する
+    vertex(map(i, 0, 199, 0, width), constrain(cy - history[i] * sc, top, h - 2));
+  }
+  endShape();
+}
+
+function fitCanvas() {
+  const stage = document.getElementById('stage');
+  const w = stage.clientWidth, h = stage.clientHeight;
+  if (w > 0 && h > 0 && (w !== width || h !== height)) resizeCanvas(w, h);
+}
+
+function windowResized() {
+  fitCanvas();
+}

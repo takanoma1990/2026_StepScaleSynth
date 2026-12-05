@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <!-- iPhone向け：拡大縮小を止め、ノッチ・ホームバー部分まで使う -->
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+    <script src="p5.js"></script>
+    <script src="p5.sound.min.js"></script>
+
+    <!-- 見た目の指定はここに直接書いている（style.css は使わない） -->
+    <style>
+      html, body {
+        margin: 0;
+        padding: 0;
+        height: 100%;
+        overflow: hidden;
+        background: #141414;
+        color: #eee;
+        font-family: -apple-system, "Hiragino Sans", sans-serif;
+        overscroll-behavior: none;        /* スクロールのはね返りを止める */
+        -webkit-user-select: none;
+        user-select: none;
+        -webkit-touch-callout: none;
+      }
+
+      /* 画面を上下に分ける：上 = キャンバス、下 = 操作パネル */
+      #app {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+      }
+      #stage {
+        flex: 1;
+        min-height: 0;
+        position: relative;
+        overflow: hidden;
+      }
+      #stage canvas { display: block; }
+
+      button {
+        font: inherit;
+        font-size: 17px;
+        color: #eee;
+        background: #2c2c2e;
+        border: none;
+        border-radius: 12px;
+        min-height: 48px;                 /* 指で押しやすい高さ */
+        padding: 0 16px;
+        touch-action: manipulation;       /* ダブルタップ拡大を止め、反応を速くする */
+        -webkit-tap-highlight-color: transparent;
+      }
+      button:active { filter: brightness(1.4); }
+      button.on { background: #0a84ff; color: #fff; }
+
+      /* ---- 開始画面 ---- */
+      #startOverlay {
+        position: fixed;
+        inset: 0;
+        z-index: 10;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        background: #141414;
+      }
+      #startBtn {
+        font-size: 22px;
+        min-height: 72px;
+        padding: 0 40px;
+        background: #0a84ff;
+        color: #fff;
+      }
+
+      /* ---- 操作パネル ---- */
+      #panel {
+        flex: none;
+        max-height: 60%;
+        overflow-y: auto;
+        background: #1c1c1e;
+        border-top-left-radius: 18px;
+        border-top-right-radius: 18px;
+        padding: 14px 20px calc(14px + env(safe-area-inset-bottom));
+      }
+      #panel[hidden], #startOverlay[hidden] { display: none; }
+
+      /* 中身は中央に寄せ、横に広がりすぎないようにする */
+      .inner {
+        max-width: 440px;
+        margin: 0 auto;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .row { display: flex; gap: 10px; align-items: center; }
+      .row > button { flex: 1; }
+      .row .grow { flex: 1; }
+      #revBtn { flex: 0 0 96px; }
+
+      .label { font-size: 14px; color: #aaa; }
+      .label span { color: #eee; margin-left: 6px; }
+
+      .seg { display: flex; gap: 6px; }
+      .seg button { flex: 1; }
+
+      /* ---- スライダー（つまみを大きく） ---- */
+      .slider { display: flex; flex-direction: column; gap: 2px; }
+      input[type="range"] {
+        -webkit-appearance: none;
+        appearance: none;
+        width: 100%;
+        height: 36px;                     /* 触れる範囲を広めに */
+        margin: 0;
+        background: transparent;
+        touch-action: none;               /* 操作中に画面が動かないように */
+      }
+      input[type="range"]::-webkit-slider-runnable-track {
+        height: 8px;
+        border-radius: 4px;
+        background: #48484a;
+      }
+      input[type="range"]::-webkit-slider-thumb {
+        -webkit-appearance: none;
+        width: 30px;
+        height: 30px;
+        margin-top: -11px;
+        border-radius: 50%;
+        background: #fff;
+        box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+      }
+      input[type="range"]:disabled { opacity: 0.35; }
+    </style>
+  </head>
+  <body>
+    <!-- 開始画面（iOSの許可ダイアログはボタン操作の中で呼ぶ必要がある） -->
+    <div id="startOverlay">
+      <button id="startBtn">タップして開始</button>
+    </div>
+
+    <div id="app">
+      <!-- キャンバスはここに入る -->
+      <div id="stage"></div>
+
+      <!-- 操作パネル -->
+      <div id="panel" hidden>
+        <div class="inner">
+          <div class="row">
+            <button id="soundBtn" class="toggle on">音 ON</button>
+            <button id="testBtn">テスト</button>
+          </div>
+
+          <div class="label">音色</div>
+          <div class="seg" id="timbreSeg">
+            <button data-timbre="mono">単音</button>
+            <button data-timbre="grain" class="on">粒</button>
+            <button data-timbre="noise">ノイズ</button>
+          </div>
+
+          <div class="slider">
+            <div class="label">音量 <span id="volVal"></span></div>
+            <input type="range" id="volSlider" min="0" max="1" step="0.01" value="0.8">
+          </div>
+
+          <div class="row">
+            <div class="label grow">リバーブ</div>
+            <button id="revBtn" class="toggle on">ON</button>
+          </div>
+
+          <div class="slider">
+            <div class="label">残響の長さ <span id="revLenVal"></span></div>
+            <input type="range" id="revLenSlider" min="0.5" max="10" step="0.5" value="5.5">
+          </div>
+
+          <div class="slider">
+            <div class="label">原音 : 残響 <span id="revMixVal"></span></div>
+            <input type="range" id="revMixSlider" min="0" max="1" step="0.01" value="0.6">
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script src="sketch.js"></script>
+  </body>
+</html>
