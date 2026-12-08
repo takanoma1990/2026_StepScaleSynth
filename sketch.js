@@ -1,5 +1,5 @@
 // 加速度から一歩を検出 → 一歩ごとに音を鳴らす（リバーブ付き）
-// 音色は3種類：単音（サイン波） / 粒（ペンタトニックの短い音をいくつか） / ホワイトノイズ＋フィルタの上下
+// 音色は3種類：単音（サイン波） / 粒（ペンタトニックの短い音をいくつか） / 風切り音（バンドパスしたホワイトノイズ）
 // p5.js v2 ＋ p5.sound（v0.4系） / スマホのブラウザで実行（HTTPS必須）
 
 let started = false;
@@ -44,16 +44,15 @@ const SPREAD = 0.25;       // 粒がばらける時間幅 [s]
 let voices = [];
 let voiceIndex = 0;
 
-// ---- ノイズ ----
-const NOISE_VOICES = 2;    // 前の一歩の音と重なってもいいように2つを交互に使う
-const NOISE_SWEEP = 0.15;  // フィルタが動く時間 [s]
-const NOISE_LOW = 300;     // フィルタの一番低い周波数 [Hz]
-const NOISE_HIGH = 1500;   // フィルタの一番高い周波数（強く踏んだとき＋1500Hz）[Hz]
-const NOISE_Q = 1;         // フィルタの鋭さ（大きいほど「ヒュー」と鋭くなる）
-const NOISE_ENV = [0.01, 0.08, 0.03, 0.15]; // 立ち上がり, 減衰, 保持, 余韻 [s]
-let noises = [];
-let noiseIndex = 0;
-let noiseUp = false;       // 一歩ごとに上がる／下がるを交互にする
+// ---- ノイズ（風切り音） ----
+// 一歩ごとに、フィルタが「ヒュッと上がって抜ける」
+const F_START = 300;       // 鳴り始めの周波数 [Hz]
+const F_PEAK_MIN = 400;    // 一番弱い一歩での頂点 [Hz]
+const F_PEAK_MAX = 2000;   // 一番強い一歩での頂点 [Hz]
+const F_END = 400;         // 抜け際の周波数 [Hz]
+const NOISE_Q = 1.5;       // フィルタの鋭さ（大きいほど「ヒュー」と鋭くなる）
+let noiseBuf;              // ホワイトノイズ（2秒分）。毎回ここから切り出して使う
+let noiseBus;              // 風切り音をまとめてリバーブへ送る
 
 // ---- リバーブ・全体 ----
 const REVERB_SEC = 5.5;    // 残響の長さ [s]（初期値）
@@ -184,26 +183,18 @@ function setupSound() {
     voices.push({ osc, env, lp, pan });
   }
 
-  // --- ノイズ：ホワイトノイズ → エンベロープ → バンドパス → パン → リバーブ ---
-  for (let i = 0; i < NOISE_VOICES; i++) {
-    const noiseSrc = new p5.Noise('white');
-    const env = new p5.Envelope(...NOISE_ENV);
-    const bp = new p5.BandPass(1000);
-    bp.res(NOISE_Q);
-    const pan = new p5.Panner();
-    chain(noiseSrc, env, bp, pan, reverb);
-    noiseSrc.start();
-    noises.push({ noiseSrc, env, bp, pan });
-  }
+  // --- ノイズ：一歩ごとに Web Audio のノードを作る（ノイズ → バンドパス → 音量 → noiseBus → リバーブ） ---
+  noiseBuf = makeNoise(ctx, 2);
+  noiseBus = ctx.createGain();
+  reverb.setInput(noiseBus);
 }
 
-// フィルタの周波数を from → to へ sec 秒かけて動かす
-function sweep(filter, from, to, sec) {
-  const f = filter.node.frequency;
-  const t = getAudioContext().currentTime;
-  f.cancelScheduledValues(t);
-  f.setValueAtTime(from, t);
-  f.exponentialRampToValueAtTime(to, t + sec);
+// ホワイトノイズのバッファを作る
+function makeNoise(ctx, sec) {
+  const buf = ctx.createBuffer(1, ctx.sampleRate * sec, ctx.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  return buf;
 }
 
 function midiToFreq(m) {
@@ -271,20 +262,32 @@ function playGrain(midi, k) {
   v.env.play();
 }
 
-// --- ノイズ：一歩ごとにフィルタが上がる／下がるを交互に。強く踏むほど大きく、高くまで動く ---
+// --- ノイズ：一歩ごとに風切り音。強く踏むほど大きく、長く、高くまで上がる ---
 function playNoise(k) {
-  const v = noises[noiseIndex];
-  noiseIndex = (noiseIndex + 1) % NOISE_VOICES;
+  const ctx = getAudioContext();
+  const t = ctx.currentTime;
+  const dur = 0.3 + 0.15 * k;
 
-  noiseUp = !noiseUp;
-  const high = NOISE_HIGH + 1500 * k;
-  if (noiseUp) sweep(v.bp, NOISE_LOW, high, NOISE_SWEEP);
-  else sweep(v.bp, high, NOISE_LOW, NOISE_SWEEP);
+  const src = ctx.createBufferSource();
+  src.buffer = noiseBuf;
 
-  v.noiseSrc.amp(0.2 + 0.3 * k, 0);
-  v.pan.pan(noiseUp ? 0.4 : -0.4);       // 上がるときは右、下がるときは左
-  v.env.play();
-  noteLabel = noiseUp ? '↑ noise' : '↓ noise';
+  const bp = ctx.createBiquadFilter();
+  bp.type = 'bandpass';
+  bp.Q.value = NOISE_Q;
+  const fTop = F_PEAK_MIN + (F_PEAK_MAX - F_PEAK_MIN) * k;
+  bp.frequency.setValueAtTime(F_START, t);
+  bp.frequency.exponentialRampToValueAtTime(fTop, t + dur * 0.4); // ヒュッと上がって
+  bp.frequency.exponentialRampToValueAtTime(F_END, t + dur);      // 抜ける
+
+  const g = ctx.createGain();
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(0.2 + 0.6 * k, t + dur * 0.35);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+
+  src.connect(bp).connect(g).connect(noiseBus);
+  src.start(t, Math.random() * 1.4); // 毎回ノイズの切り出し位置を変える
+  src.stop(t + dur + 0.05);
+  noteLabel = '~ whoosh';
 }
 
 // ---- 全体の音量・リバーブ ----
