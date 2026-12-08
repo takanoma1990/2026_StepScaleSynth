@@ -1,5 +1,6 @@
 // 加速度から一歩を検出 → 一歩ごとに音を鳴らす（リバーブ付き）
-// 音色は3種類：単音（サイン波） / 粒（ペンタトニックの短い音をいくつか） / 風切り音（バンドパスしたホワイトノイズ）
+// 音色は4種類：単音（サイン波） / 粒（ペンタトニックの短い音をいくつか） / 風切り音（バンドパスしたホワイトノイズ）
+//             / 水面（sound/waterSurface.wav をグラニュラーでループし、動きに合わせて音量を上げる）
 // p5.js v2 ＋ p5.sound（v0.4系） / スマホのブラウザで実行（HTTPS必須）
 
 let started = false;
@@ -26,12 +27,13 @@ let lastNote = -1;
 let noteLabel = '';
 
 // ---- 音色の切り替え ----
-let timbre = 'grain';      // 'mono' | 'grain' | 'noise'
+let timbre = 'grain';      // 'mono' | 'grain' | 'noise' | 'water'
 let soundOn = true;
 
 // ---- 高さの調整（半音単位、UIのスライダーで変える） ----
 let monoShift = 0;         // 単音を何半音ずらすか
 let noiseShift = 0;        // ノイズのフィルタ周波数を何半音ずらすか
+let waterShift = 0;        // 水面の音を何半音ずらすか
 
 // ---- 単音（サイン波） ----
 const MONO_GLIDE = 0.02;   // 音程が移るときのすべり [s]
@@ -57,6 +59,25 @@ const F_END = 400;         // 抜け際の周波数 [Hz]
 const NOISE_Q = 1.5;       // フィルタの鋭さ（大きいほど「ヒュー」と鋭くなる）
 let noiseBuf;              // ホワイトノイズ（2秒分）。毎回ここから切り出して使う
 let noiseBus;              // 風切り音をまとめてリバーブへ送る
+
+// ---- 水面（グラニュラーでループ） ----
+const WATER_FILE = 'sound/waterSurface.wav';
+const GRAIN_LEN = 0.5;     // 1粒の長さ [s]
+const GRAIN_OVERLAP = 0.1; // 前後の粒が重なる長さ [s]（この間でクロスフェード）
+const GRAIN_HOP = GRAIN_LEN - GRAIN_OVERLAP; // 次の粒を鳴らすまでの間隔 [s]
+const WATER_VOL = 0.9;     // 一番大きく動いたときの音量
+const MOVE_MIN = 0.3;      // これより小さい動きは無音 [m/s^2]
+const MOVE_MAX = 3;        // これ以上の動きで最大音量 [m/s^2]
+const LEVEL_UP = 0.3;      // 動いたときに音量が上がる速さ（0〜1、大きいほど速い）
+const LEVEL_DOWN = 0.02;   // 止まったときに音量が下がる速さ（0〜1、小さいほどゆっくり）
+let waterBuf = null;       // 読み込んだ音
+let waterLoadError = false;
+let waterGain;             // 動きに合わせて上下させる音量
+let waterLevel = 0;        // 今の動きの大きさ（0〜1）
+let waterPos = 0;          // 次の粒を音のどこから切り出すか [s]
+let nextGrainTime = 0;     // 次の粒を鳴らす時刻 [s]
+let waterTimer = null;
+let fadeIn, fadeOut;       // 粒の立ち上がり・消え際のカーブ（音量が落ち込まないsin/cos）
 
 // ---- リバーブ・全体 ----
 const REVERB_SEC = 5.5;    // 残響の長さ [s]（初期値）
@@ -103,6 +124,7 @@ async function start() {
   if (motionOK) window.addEventListener('devicemotion', onMotion);
 
   started = true;
+  updateWater();
   document.getElementById('startOverlay').hidden = true;
   document.getElementById('panel').hidden = false;
 }
@@ -191,6 +213,87 @@ function setupSound() {
   noiseBuf = makeNoise(ctx, 2);
   noiseBus = ctx.createGain();
   reverb.setInput(noiseBus);
+
+  // --- 水面：粒（BufferSource → 粒ごとの音量） → waterGain（動きで上下） → リバーブ ---
+  waterGain = ctx.createGain();
+  waterGain.gain.value = 0;
+  reverb.setInput(waterGain);
+  // 重なる部分で音量が落ち込まないよう、sin / cos のカーブでクロスフェードする
+  const N = 64;
+  fadeIn = new Float32Array(N);
+  fadeOut = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    const x = (i / (N - 1)) * (Math.PI / 2);
+    fadeIn[i] = Math.sin(x);
+    fadeOut[i] = Math.cos(x);
+  }
+  loadWater(ctx);
+}
+
+// sound/waterSurface.wav を読み込む
+async function loadWater(ctx) {
+  try {
+    const res = await fetch(WATER_FILE);
+    if (!res.ok) throw new Error(res.status);
+    waterBuf = await ctx.decodeAudioData(await res.arrayBuffer());
+    updateWater();
+  } catch (e) {
+    console.error('水面の音を読み込めません', e);
+    waterLoadError = true;
+  }
+}
+
+// 水面を選んでいるときだけ粒を鳴らし続ける
+function updateWater() {
+  if (timbre === 'water' && waterBuf && started) {
+    if (!waterTimer) {
+      nextGrainTime = getAudioContext().currentTime + 0.05;
+      waterTimer = setInterval(scheduleGrains, 50);
+    }
+  } else if (waterTimer) {
+    clearInterval(waterTimer);
+    waterTimer = null;
+  }
+}
+
+// 0.2秒先までの粒を予約する（タイマーのずれがあっても途切れないように）
+function scheduleGrains() {
+  const now = getAudioContext().currentTime;
+  if (nextGrainTime < now) nextGrainTime = now + 0.01; // 画面を離れていたときなど
+  while (nextGrainTime < now + 0.2) {
+    playWaterGrain(nextGrainTime);
+    nextGrainTime += GRAIN_HOP;
+  }
+}
+
+// 500msの粒を1つ鳴らす。再生速度でピッチを変え、切り出し位置は元の速さで進める
+// （ピッチを変えても水の流れる速さは変わらない）
+function playWaterGrain(t) {
+  const ctx = getAudioContext();
+  const rate = Math.pow(2, waterShift / 12);
+  const span = GRAIN_LEN * rate;           // 元の音から読む長さ [s]
+  if (waterPos + span > waterBuf.duration) waterPos = 0; // 最後まで来たら頭に戻る
+
+  const src = ctx.createBufferSource();
+  src.buffer = waterBuf;
+  src.playbackRate.value = rate;
+
+  const g = ctx.createGain();
+  g.gain.value = 0;
+  g.gain.setValueCurveAtTime(fadeIn, t, GRAIN_OVERLAP);
+  g.gain.setValueCurveAtTime(fadeOut, t + GRAIN_LEN - GRAIN_OVERLAP, GRAIN_OVERLAP);
+
+  src.connect(g).connect(waterGain);
+  src.start(t, waterPos, span);
+  waterPos += GRAIN_HOP;
+}
+
+// 動きの大きさに音量を追従させる（draw() から毎フレーム呼ぶ）
+function updateWaterLevel() {
+  const target = constrain(map(Math.abs(smoothAcc), MOVE_MIN, MOVE_MAX, 0, 1), 0, 1);
+  waterLevel += (target - waterLevel) * (target > waterLevel ? LEVEL_UP : LEVEL_DOWN);
+  const vol = timbre === 'water' ? WATER_VOL * waterLevel : 0;
+  waterGain.gain.setTargetAtTime(vol, getAudioContext().currentTime, 0.03);
 }
 
 // ホワイトノイズのバッファを作る
@@ -228,7 +331,8 @@ function playStep(strength) {
   const k = constrain(map(strength, THRESH, STRONG, 0, 1), 0, 1);
   if (timbre === 'mono') playMono(k);
   else if (timbre === 'grain') playBurst(k);
-  else playNoise(k);
+  else if (timbre === 'noise') playNoise(k);
+  else waterLevel = max(waterLevel, 0.4 + 0.6 * k); // 水面：一歩で音量を持ち上げる（テストボタン用にも）
 }
 
 // --- 単音：一歩でサイン波を1音。強く踏むほど大きく ---
@@ -335,18 +439,25 @@ function setupUI() {
       ensureAudio();
       timbre = btn.dataset.timbre;
       segButtons.forEach((b) => b.classList.toggle('on', b === btn));
-      noteLabel = '';
+      noteLabel = timbre !== 'water' ? '' : waterLoadError ? '水面の音を読み込めません' : '≈ water';
+      updateWater();
     });
   });
 
-  // 高さ（単音・ノイズ）：半音単位
+  // 高さ（単音・ノイズ・水面）：半音単位
   const signed = (n) => (n > 0 ? '+' + n : n < 0 ? '−' + -n : '0');
   const monoPitch = $('monoPitchSlider');
   const noisePitch = $('noisePitchSlider');
+  const waterPitch = $('waterPitchSlider');
   const showPitch = () => {
     $('monoPitchVal').textContent = signed(monoShift);
     $('noisePitchVal').textContent = signed(noiseShift);
+    $('waterPitchVal').textContent = signed(waterShift);
   };
+  waterPitch.addEventListener('input', () => {
+    waterShift = parseInt(waterPitch.value, 10);
+    showPitch();
+  });
   monoPitch.addEventListener('input', () => {
     monoShift = parseInt(monoPitch.value, 10);
     showPitch();
@@ -406,6 +517,7 @@ function setupUI() {
 function draw() {
   background(20);
   if (!started) return;
+  updateWaterLevel();
 
   const h = height;
 

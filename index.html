@@ -156,17 +156,23 @@
             <button data-timbre="mono">単音</button>
             <button data-timbre="grain" class="on">粒</button>
             <button data-timbre="noise">ノイズ</button>
+            <button data-timbre="water">水面</button>
           </div>
 
-          <!-- 高さ（半音単位）：単音とノイズを横に並べる -->
+          <!-- 高さ（半音単位）：単音・ノイズ・水面を横に並べる -->
+          <div class="label">高さ（半音）</div>
           <div class="row">
             <div class="slider">
-              <div class="label">単音の高さ <span id="monoPitchVal"></span></div>
+              <div class="label">単音 <span id="monoPitchVal"></span></div>
               <input type="range" id="monoPitchSlider" min="-12" max="12" step="1" value="0">
             </div>
             <div class="slider">
-              <div class="label">ノイズの高さ <span id="noisePitchVal"></span></div>
+              <div class="label">ノイズ <span id="noisePitchVal"></span></div>
               <input type="range" id="noisePitchSlider" min="-12" max="12" step="1" value="0">
+            </div>
+            <div class="slider">
+              <div class="label">水面 <span id="waterPitchVal"></span></div>
+              <input type="range" id="waterPitchSlider" min="-12" max="12" step="1" value="0">
             </div>
           </div>
 
