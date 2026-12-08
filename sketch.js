@@ -29,6 +29,10 @@ let noteLabel = '';
 let timbre = 'grain';      // 'mono' | 'grain' | 'noise'
 let soundOn = true;
 
+// ---- 高さの調整（半音単位、UIのスライダーで変える） ----
+let monoShift = 0;         // 単音を何半音ずらすか
+let noiseShift = 0;        // ノイズのフィルタ周波数を何半音ずらすか
+
 // ---- 単音（サイン波） ----
 const MONO_GLIDE = 0.02;   // 音程が移るときのすべり [s]
 // エンベロープ：立ち上がり, 減衰, 保持, 余韻 [s]
@@ -229,7 +233,7 @@ function playStep(strength) {
 
 // --- 単音：一歩でサイン波を1音。強く踏むほど大きく ---
 function playMono(k) {
-  const midi = randomNote();
+  const midi = randomNote() + monoShift;
   mono.osc.freq(midiToFreq(midi), MONO_GLIDE);
   mono.osc.amp(0.25 + 0.35 * k, 0);
   mono.env.play();
@@ -274,10 +278,12 @@ function playNoise(k) {
   const bp = ctx.createBiquadFilter();
   bp.type = 'bandpass';
   bp.Q.value = NOISE_Q;
+  // 高さの調整：3つの周波数を同じ比率でまとめてずらす（12半音 = 2倍）
+  const r = Math.pow(2, noiseShift / 12);
   const fTop = F_PEAK_MIN + (F_PEAK_MAX - F_PEAK_MIN) * k;
-  bp.frequency.setValueAtTime(F_START, t);
-  bp.frequency.exponentialRampToValueAtTime(fTop, t + dur * 0.4); // ヒュッと上がって
-  bp.frequency.exponentialRampToValueAtTime(F_END, t + dur);      // 抜ける
+  bp.frequency.setValueAtTime(F_START * r, t);
+  bp.frequency.exponentialRampToValueAtTime(fTop * r, t + dur * 0.4); // ヒュッと上がって
+  bp.frequency.exponentialRampToValueAtTime(F_END * r, t + dur);      // 抜ける
 
   const g = ctx.createGain();
   g.gain.setValueAtTime(0.0001, t);
@@ -332,6 +338,24 @@ function setupUI() {
       noteLabel = '';
     });
   });
+
+  // 高さ（単音・ノイズ）：半音単位
+  const signed = (n) => (n > 0 ? '+' + n : n < 0 ? '−' + -n : '0');
+  const monoPitch = $('monoPitchSlider');
+  const noisePitch = $('noisePitchSlider');
+  const showPitch = () => {
+    $('monoPitchVal').textContent = signed(monoShift);
+    $('noisePitchVal').textContent = signed(noiseShift);
+  };
+  monoPitch.addEventListener('input', () => {
+    monoShift = parseInt(monoPitch.value, 10);
+    showPitch();
+  });
+  noisePitch.addEventListener('input', () => {
+    noiseShift = parseInt(noisePitch.value, 10);
+    showPitch();
+  });
+  showPitch();
 
   // 音量
   const vol = $('volSlider');
@@ -388,14 +412,14 @@ function draw() {
   // 上から：歩数 → 音名 → 波形（文字は固定の位置、波形は残りの高さに合わせる）
   fill(255);
   noStroke();
-  textSize(48);
-  text(steps, width / 2, 44);
+  textSize(40);
+  text(steps, width / 2, 34);
   textSize(13);
-  text('steps', width / 2, 78);
-  textSize(20);
-  text(noteLabel, width / 2, 110);
+  text('steps', width / 2, 62);
+  textSize(18);
+  text(noteLabel, width / 2, 88);
 
-  const top = 135;                    // 波形を描く範囲の上端
+  const top = 110;                    // 波形を描く範囲の上端
   const area = max(h - top - 8, 40);  // 波形を描く範囲の高さ
 
   if (!motionOK) {

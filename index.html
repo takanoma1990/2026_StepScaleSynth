@@ -75,7 +75,7 @@
       /* ---- 操作パネル ---- */
       #panel {
         flex: none;
-        max-height: 60%;
+        max-height: 70%;                  /* 加速度の画面を少し狭めて、パネルを広げる */
         overflow-y: auto;
         background: #1c1c1e;
         border-top-left-radius: 18px;
@@ -106,6 +106,7 @@
 
       /* ---- スライダー（つまみを大きく） ---- */
       .slider { display: flex; flex-direction: column; gap: 2px; }
+      .row > .slider { flex: 1; min-width: 0; }  /* 横に2つ並べるとき */
       input[type="range"] {
         -webkit-appearance: none;
         appearance: none;
@@ -155,6 +156,18 @@
             <button data-timbre="mono">単音</button>
             <button data-timbre="grain" class="on">粒</button>
             <button data-timbre="noise">ノイズ</button>
+          </div>
+
+          <!-- 高さ（半音単位）：単音とノイズを横に並べる -->
+          <div class="row">
+            <div class="slider">
+              <div class="label">単音の高さ <span id="monoPitchVal"></span></div>
+              <input type="range" id="monoPitchSlider" min="-12" max="12" step="1" value="0">
+            </div>
+            <div class="slider">
+              <div class="label">ノイズの高さ <span id="noisePitchVal"></span></div>
+              <input type="range" id="noisePitchSlider" min="-12" max="12" step="1" value="0">
+            </div>
           </div>
 
           <div class="slider">
